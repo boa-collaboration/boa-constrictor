@@ -2,6 +2,7 @@ pyyaml>=6.0
 tqdm>=4.0
 constriction==0.4.1
 mambapy==1.2.0
+minGRU-pytorch
 numpy==2.3.3
 pybind11==3.0.1
 scikit-learn==1.7.2
