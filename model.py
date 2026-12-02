@@ -135,11 +135,15 @@ class GRUBlock(nn.Module):
 # O(L / P) wall-clock on very long sequences.
 # ──────────────────────────────────────────────────────────────────
 
-from minGRU_pytorch.minGRU import (
-    heinsen_associative_scan_log,
-    log_g as _mingru_log_g,
-    g as _mingru_g,
-)
+try:
+    from minGRU_pytorch.minGRU import (
+        heinsen_associative_scan_log,
+        log_g as _mingru_log_g,
+        g as _mingru_g,
+    )
+    _HAS_MINGRU = True
+except ImportError:
+    _HAS_MINGRU = False
 
 
 class _MinGRUCell(nn.Module):
@@ -156,6 +160,11 @@ class _MinGRUCell(nn.Module):
 
     def __init__(self, d_model: int):
         super().__init__()
+        if not _HAS_MINGRU:
+            raise ImportError(
+                "The 'mingru' backbone requires 'minGRU-pytorch'. "
+                "Install it with: pip install minGRU-pytorch"
+            )
         self.linear_z = nn.Linear(d_model, d_model)
         self.linear_h = nn.Linear(d_model, d_model)
         self.d_model = d_model

@@ -566,6 +566,7 @@ def main():
 
             # After successful training, persist model_path into the YAML config
             trained_ckpt = exp_dir / f"{name}_final_model_{precision}.pt"
+            model_path = trained_ckpt
             final_model_name = f"{name}_final_model_{precision}.pt"
             try:
                 cfg_path: Path = Path(args.config)
@@ -868,7 +869,12 @@ def main():
             compression_ratio = original_size / boa_size if boa_size > 0 else float('inf')
 
             # Model-inclusive reporting [Referee Major #3]
-            model_file = exp_dir / f"{name}_final_model_{precision}.pt"
+            default_model_file = exp_dir / f"{name}_final_model_{precision}.pt"
+            model_file = (
+                Path(model_path)
+                if (model_path is not None and Path(model_path).exists())
+                else default_model_file
+            )
             model_size_bytes = model_file.stat().st_size if model_file.exists() else 0
             boa_size_with_model = boa_size + model_size_bytes
             ratio_with_model = original_size / boa_size_with_model if boa_size_with_model > 0 else float('inf')
