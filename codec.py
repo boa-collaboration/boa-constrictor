@@ -48,6 +48,15 @@ if IS_CUDA:
         inf = model.init_stream(max_len=maxL, batch_size=N, device=device, dtype=torch.float32)
         prev = X[:, 0].clone()  # [N] device
 
+        end_counts = [0] * (maxL + 1)
+        for L in Ls:
+            end_counts[L] += 1
+        active_counts = [0] * maxL
+        active_now = N
+        for t in range(maxL):
+            active_now -= end_counts[t]
+            active_counts[t] = active_now
+
         total_steps = sum(L - 1 for L in Ls)
         pbar = tqdm(total=total_steps, disable=not progress, desc=f"Compress (GPU streams x{N})",
                     unit="KB", unit_scale=1/1024, mininterval=0.2)
@@ -56,8 +65,6 @@ if IS_CUDA:
         for t in range(1, maxL):
             # Active lanes this step
             lens_mask = (lens_t > t)  # [N] bool on device
-            if not torch.any(lens_mask):
-                break
 
             # Compute probabilities on GPU for current prev
             logits = model.step(prev, inf)
@@ -75,8 +82,9 @@ if IS_CUDA:
             # Update prev only for active lanes
             prev = torch.where(lens_mask, X[:, t], prev)
 
-            # Progress: number of lanes still active at step t
-            pbar.update(int(lens_mask.sum().item()))
+            # Progress: precomputed on CPU (no GPU sync)
+            if progress:
+                pbar.update(active_counts[t])
 
         pbar.close()
 
@@ -114,6 +122,15 @@ if IS_CUDA:
             inf = model.init_stream(max_len=maxL, batch_size=N, device=device, dtype=torch.float32)
             prev = torch.as_tensor(first_bytes, dtype=torch.long, device=device)
 
+            end_counts = [0] * (maxL + 1)
+            for L in full_lens:
+                end_counts[L] += 1
+            active_counts = [0] * maxL
+            active_now = N
+            for t in range(maxL):
+                active_now -= end_counts[t]
+                active_counts[t] = active_now
+
             total_steps = sum(L - 1 for L in full_lens)
             pbar = tqdm(total=total_steps, disable=not progress, desc=f"Decompress (GPU streams x{N})",
                         unit="KB", unit_scale=1/1024, mininterval=0.2)
@@ -124,8 +141,6 @@ if IS_CUDA:
             out_syms = torch.empty((N,), dtype=torch.int32, device=device)
             for t in range(1, maxL):
                 lens_mask = (lens_t > t)
-                if not torch.any(lens_mask):
-                    break
 
                 # Compute probabilities on GPU for current prev
                 logits = model.step(prev, inf)
@@ -136,11 +151,12 @@ if IS_CUDA:
                 # Decode on GPU into out_syms (masked lanes only)
                 dec.decode_step(probs_gpu, out_syms, mask=lens_mask)
 
-                # Write decoded symbols for active lanes and update prev
-                outs_gpu[lens_mask, t] = out_syms[lens_mask].to(torch.uint8)
+                # Write decoded symbols for step t (inactive lanes are sliced off below)
+                outs_gpu[:, t] = out_syms.to(torch.uint8)
                 prev = torch.where(lens_mask, out_syms.to(torch.long), prev)
 
-                pbar.update(int(lens_mask.sum().item()))
+                if progress:
+                    pbar.update(active_counts[t])
 
             pbar.close()
 

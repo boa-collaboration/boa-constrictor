@@ -262,20 +262,24 @@ def _build_and_import_cuda_extension() -> object:
             for (int i=0;i<N;i++) sizes[i] = sizes_list[i].cast<int>();
             cudaMemcpy(d_sizes, sizes.data(), sizeof(int)*N, cudaMemcpyHostToDevice);
         }
-        void encode_step_from_device(uint64_t symbols_ptr, uint64_t probs_ptr, uint64_t mask_ptr) {
+        void encode_step_from_device(uint64_t symbols_ptr, uint64_t probs_ptr, uint64_t mask_ptr, uint64_t stream_ptr = 0) {
             const int32_t* d_symbols = reinterpret_cast<const int32_t*>(symbols_ptr);
             const float* d_probs = reinterpret_cast<const float*>(probs_ptr);
             const uint8_t* d_mask = reinterpret_cast<const uint8_t*>(mask_ptr);
+            cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
             int threads = 128; int blocks = (N + threads - 1) / threads;
-            encode_kernel<<<blocks, threads>>>(d_symbols, d_probs, N, K, d_words, d_enc_states, pitch, d_mask);
-            cudaDeviceSynchronize();
+            encode_kernel<<<blocks, threads, 0, stream>>>(d_symbols, d_probs, N, K, d_words, d_enc_states, pitch, d_mask);
         }
-        void finalize() {
+        void finalize(uint64_t stream_ptr = 0) {
+            cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
             int threads = 128; int blocks = (N + threads - 1) / threads;
-            finalize_kernel<<<blocks, threads>>>(N, d_words, d_enc_states, pitch, d_sizes);
-            cudaDeviceSynchronize();
+            finalize_kernel<<<blocks, threads, 0, stream>>>(N, d_words, d_enc_states, pitch, d_sizes);
+            cudaStreamSynchronize(stream);
         }
-        std::vector<py::array_t<uint32_t>> get_compressed_host() {
+        std::vector<py::array_t<uint32_t>> get_compressed_host(uint64_t stream_ptr = 0) {
+            if (stream_ptr != 0) {
+                cudaStreamSynchronize(reinterpret_cast<cudaStream_t>(stream_ptr));
+            }
             std::vector<int> sizes(N);
             cudaMemcpy(sizes.data(), d_sizes, sizeof(int) * N, cudaMemcpyDeviceToHost);
             std::vector<uint32_t> buf((size_t)N * (size_t)pitch);
@@ -290,18 +294,18 @@ def _build_and_import_cuda_extension() -> object:
             }
             return out;
         }
-        void init_decoder_from_current_bytes() {
+        void init_decoder_from_current_bytes(uint64_t stream_ptr = 0) {
+            cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
             int threads = 128; int blocks = (N + threads - 1) / threads;
-            init_dec_kernel<<<blocks, threads>>>(N, d_words, d_sizes, d_dec_states, pitch);
-            cudaDeviceSynchronize();
+            init_dec_kernel<<<blocks, threads, 0, stream>>>(N, d_words, d_sizes, d_dec_states, pitch);
         }
-        void decode_step_to_device(uint64_t probs_ptr, uint64_t out_symbols_ptr, uint64_t mask_ptr) {
+        void decode_step_to_device(uint64_t probs_ptr, uint64_t out_symbols_ptr, uint64_t mask_ptr, uint64_t stream_ptr = 0) {
             const float* d_probs = reinterpret_cast<const float*>(probs_ptr);
             int32_t* d_out = reinterpret_cast<int32_t*>(out_symbols_ptr);
             const uint8_t* d_mask = reinterpret_cast<const uint8_t*>(mask_ptr);
+            cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
             int threads = 128; int blocks = (N + threads - 1) / threads;
-            decode_step_kernel<<<blocks, threads>>>(N, K, d_probs, d_words, d_sizes, d_dec_states, pitch, d_out, d_mask);
-            cudaDeviceSynchronize();
+            decode_step_kernel<<<blocks, threads, 0, stream>>>(N, K, d_probs, d_words, d_sizes, d_dec_states, pitch, d_out, d_mask);
         }
     };
 
@@ -315,12 +319,15 @@ def _build_and_import_cuda_extension() -> object:
             .def("set_sizes_from_host", &RangeCoderBatch::set_sizes_from_host,
                  py::arg("sizes_list"))
             .def("encode_step_from_device", &RangeCoderBatch::encode_step_from_device,
-                 py::arg("symbols_ptr"), py::arg("probs_ptr"), py::arg("mask_ptr") = 0)
-            .def("finalize", &RangeCoderBatch::finalize)
-            .def("get_compressed_host", &RangeCoderBatch::get_compressed_host)
-            .def("init_decoder_from_current_bytes", &RangeCoderBatch::init_decoder_from_current_bytes)
+                 py::arg("symbols_ptr"), py::arg("probs_ptr"), py::arg("mask_ptr") = 0, py::arg("stream_ptr") = 0)
+            .def("finalize", &RangeCoderBatch::finalize,
+                 py::arg("stream_ptr") = 0)
+            .def("get_compressed_host", &RangeCoderBatch::get_compressed_host,
+                 py::arg("stream_ptr") = 0)
+            .def("init_decoder_from_current_bytes", &RangeCoderBatch::init_decoder_from_current_bytes,
+                 py::arg("stream_ptr") = 0)
             .def("decode_step_to_device", &RangeCoderBatch::decode_step_to_device,
-                 py::arg("probs_ptr"), py::arg("out_symbols_ptr"), py::arg("mask_ptr") = 0);
+                 py::arg("probs_ptr"), py::arg("out_symbols_ptr"), py::arg("mask_ptr") = 0, py::arg("stream_ptr") = 0);
     }
     ''')
 
@@ -521,19 +528,26 @@ class gpu:
                     if mask.dtype != torch.uint8:
                         mask = mask.to(torch.uint8)
                     mask_ptr = int(mask.data_ptr())
-                self._batch.encode_step_from_device(int(symbols_gpu.data_ptr()), int(probs_gpu.data_ptr()), mask_ptr)
+                stream_ptr = int(torch.cuda.current_stream(symbols_gpu.device).cuda_stream)
+                self._batch.encode_step_from_device(int(symbols_gpu.data_ptr()), int(probs_gpu.data_ptr()), mask_ptr, stream_ptr)
 
             def finalize(self):
-                self._batch.finalize()
+                import torch
+                stream_ptr = int(torch.cuda.current_stream().cuda_stream)
+                self._batch.finalize(stream_ptr)
 
             def get_compressed_list(self):
-                return self._batch.get_compressed_host()
+                import torch
+                stream_ptr = int(torch.cuda.current_stream().cuda_stream)
+                return self._batch.get_compressed_host(stream_ptr)
 
             def get_sizes_list(self):
                 return self._batch.get_sizes_host()
 
             def init_decoder(self):
-                self._batch.init_decoder_from_current_bytes()
+                import torch
+                stream_ptr = int(torch.cuda.current_stream().cuda_stream)
+                self._batch.init_decoder_from_current_bytes(stream_ptr)
 
             def decode_step(self, probs_gpu, out_symbols_gpu, mask=None):
                 import torch
@@ -547,4 +561,5 @@ class gpu:
                     if mask.dtype != torch.uint8:
                         mask = mask.to(torch.uint8)
                     mask_ptr = int(mask.data_ptr())
-                self._batch.decode_step_to_device(int(probs_gpu.data_ptr()), int(out_symbols_gpu.data_ptr()), mask_ptr)
+                stream_ptr = int(torch.cuda.current_stream(probs_gpu.device).cuda_stream)
+                self._batch.decode_step_to_device(int(probs_gpu.data_ptr()), int(out_symbols_gpu.data_ptr()), mask_ptr, stream_ptr)
